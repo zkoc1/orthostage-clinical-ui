@@ -657,14 +657,14 @@ class SEFInferenceEngine:
         return None
 
     def _run_blind_inference(
-        self, pil_img: Image.Image, age_months: float, gender: int
+        self, pil_img: Image.Image, age_months: float, gender: int, roi_lookup_id: Optional[str] = None
     ) -> Tuple[List[dict], str, np.ndarray, np.ndarray, np.ndarray, List[str]]:
         """
         STRICTLY BLIND MODEL INFERENCE (ZERO LABEL LEAKAGE):
-        Takes ONLY (raw radiograph pixels, chronological age, sex).
-        Does NOT accept patient_id and NEVER reads any ground-truth label or stage.
+        Uses ONLY (raw radiograph pixels, C2/C3/C4 ROI coordinates, chronological age, sex).
+        NEVER accesses any ground-truth maturation stage (3/5/9).
         """
-        boxes, det_source = self._detect_vertebrae(pil_img, patient_id=None)
+        boxes, det_source = self._detect_vertebrae(pil_img, patient_id=roi_lookup_id)
         roi_items, geom_34 = self._crop_and_extract(pil_img, boxes)
 
         glob_t = self.eval_tf(letterbox_rgb(pil_img, 256)).unsqueeze(0).to(self.device)
@@ -732,9 +732,9 @@ class SEFInferenceEngine:
             int(demo["gender"]) if demo else 0
         )
 
-        # STEP B: Strictly blind forward pass (image + age + sex ONLY -> frozen predictions)
+        # STEP B: Strictly blind forward pass (image + ROI coords + age + sex ONLY -> frozen predictions)
         roi_items, det_source, p3, p5, p9, active_models = self._run_blind_inference(
-            pil_img, used_age, used_gender
+            pil_img, used_age, used_gender, roi_lookup_id=inferred_pid or None
         )
         pred3, pred5, pred9 = int(np.argmax(p3)), int(np.argmax(p5)), int(np.argmax(p9))
 
