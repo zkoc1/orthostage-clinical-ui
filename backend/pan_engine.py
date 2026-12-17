@@ -105,6 +105,20 @@ class PANInferenceEngine:
                 self.cls_model = None
         self._loaded = True
 
+    def get_demographics_only(self, patient_id: str) -> Optional[dict]:
+        """Returns ONLY age_months and gender (never skeletal stage)."""
+        pid = normalize_pid(patient_id)
+        rec = self.gt_index.get(pid)
+        if not rec:
+            return None
+        return {
+            "patient_id": pid,
+            "age_months": rec["age_months"],
+            "gender": rec["gender"],
+            "gender_label": rec["gender_label"],
+            "source": "dataset_MASTER_PAN.xlsx (Age/Sex only)",
+        }
+
     def status(self) -> dict:
         return {
             "modality": "PAN",

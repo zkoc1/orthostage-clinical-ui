@@ -46,6 +46,23 @@ def list_samples():
     return {"sef": sef_engine.list_samples(limit=9)}
 
 
+@app.get("/api/patient-demographics/{modality}/{patient_id}")
+def get_patient_demographics(modality: str, patient_id: str):
+    """Returns ONLY age (months) and sex for UI auto-fill. NEVER returns any stage label."""
+    mod = modality.strip().upper()
+    engine = sef_engine if mod == "SEF" else pan_engine
+    info = engine.get_demographics_only(patient_id)
+    if not info:
+        return {"found": False, "age_months": None, "gender": None}
+    return {
+        "found": True,
+        "patient_id": info["patient_id"],
+        "age_months": info["age_months"],
+        "gender": info["gender"],
+        "gender_label": info["gender_label"],
+    }
+
+
 @app.get("/api/sample-image/{patient_id}")
 def get_sample_image(patient_id: str):
     try:

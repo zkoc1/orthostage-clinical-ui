@@ -83,11 +83,26 @@ export default function App() {
     setActiveSampleId('');
     setResult(null);
     setError('');
-    setPatientId(file.name.replace(/\.[^.]+$/, ''));
+    const stem = file.name.replace(/\.[^.]+$/, '');
+    setPatientId(stem);
+    setAgeMonths('');
+    setGender('');
     try {
       setPreviewUrl(await readDataUrl(file));
     } catch {
       setError('Unable to read image file.');
+    }
+    if (stem) {
+      try {
+        const res = await fetch(`/api/patient-demographics/${modality}/${encodeURIComponent(stem)}`);
+        const demo = await safeJson(res);
+        if (demo?.found) {
+          setAgeMonths(String(demo.age_months));
+          setGender(String(demo.gender));
+        }
+      } catch {
+        // backend offline
+      }
     }
   };
 

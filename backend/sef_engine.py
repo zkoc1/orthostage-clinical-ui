@@ -17,6 +17,7 @@ from torchvision import models, transforms
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 EXCEL_SEF_PATH = WORKSPACE_ROOT / "dataset_MASTER_SEF.xlsx"
+TEST_ONLY_EXCEL_PATH = WORKSPACE_ROOT / "SEF_SADECE_TEST_ZERO_LEAKAGE" / "SEF_SADECE_TEST_300_ZERO_LEAKAGE.xlsx"
 RAW_IMG_DIR = WORKSPACE_ROOT / "sefler_resized" / "images"
 RAW_LBL_DIR = WORKSPACE_ROOT / "sefler_resized" / "labels"
 YOLO_WEIGHTS_PATH = (
@@ -612,30 +613,58 @@ class SEFInferenceEngine:
                 return p.read_bytes(), p.name
         raise FileNotFoundError(f"Sample radiograph not found: {patient_id}")
 
-    @torch.no_grad()
-    def analyze(
-        self,
-        image_bytes: bytes,
-        filename: str = "",
-        patient_id: Optional[str] = None,
-        age_months: Optional[float] = None,
-        gender: Optional[int] = None,
-    ) -> dict:
-        self._ensure_models()
-        pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        W, H = pil_img.size
+    def get_demographics_only(self, patient_id: str) -> Optional[dict]:
+        """
+        ZERO-LEAKAGE DEMOGRAPHICS LOOKUP:
+        Returns ONLY chronological age (months) and sex (0/1).
+        NEVER accesses or returns any skeletal stage label.
+        Prioritizes the locked test-only file (SEF_SADECE_TEST_300_ZERO_LEAKAGE.xlsx).
+        """
+        pid = normalize_pid(patient_id)
+        if not pid:
+            return None
+        # 1) Prefer locked test-only manifest
+        if TEST_ONLY_EXCEL_PATH.exists():
+            try:
+                if not hasattr(self, "_test_demo_index"):
+                    df_t = pd.read_excel(TEST_ONLY_EXCEL_PATH)
+                    self._test_demo_index = {}
+                    for _, r in df_t.iterrows():
+                        p = normalize_pid(r.get("Patient_ID", ""))
+                        g_raw = str(r.get("Gender", "")).strip().lower()
+                        g_int = 1 if g_raw in ("male", "1", "1.0", "erkek", "m") else 0
+                        self._test_demo_index[p] = {
+                            "patient_id": p,
+                            "age_months": round(float(r["Age_Months"]), 1),
+                            "gender": g_int,
+                            "gender_label": "Male" if g_int == 1 else "Female",
+                            "source": "SEF_SADECE_TEST_300_ZERO_LEAKAGE.xlsx",
+                        }
+                if pid in self._test_demo_index:
+                    return dict(self._test_demo_index[pid])
+            except Exception:
+                pass
+        # 2) Fallback demographics-only fields (age & sex ONLY, never stage)
+        rec = self.gt_index.get(pid)
+        if rec:
+            return {
+                "patient_id": pid,
+                "age_months": rec["age_months"],
+                "gender": rec["gender"],
+                "gender_label": rec["gender_label"],
+                "source": "Registry (Age/Sex only)",
+            }
+        return None
 
-        inferred_pid = normalize_pid(patient_id or Path(filename).stem or "")
-        gt_record = self.gt_index.get(inferred_pid)
-
-        used_age = float(age_months) if age_months is not None else (
-            float(gt_record["age_months"]) if gt_record else self.age_mean
-        )
-        used_gender = int(gender) if gender is not None else (
-            int(gt_record["gender"]) if gt_record else 0
-        )
-
-        boxes, det_source = self._detect_vertebrae(pil_img, inferred_pid)
+    def _run_blind_inference(
+        self, pil_img: Image.Image, age_months: float, gender: int
+    ) -> Tuple[List[dict], str, np.ndarray, np.ndarray, np.ndarray, List[str]]:
+        """
+        STRICTLY BLIND MODEL INFERENCE (ZERO LABEL LEAKAGE):
+        Takes ONLY (raw radiograph pixels, chronological age, sex).
+        Does NOT accept patient_id and NEVER reads any ground-truth label or stage.
+        """
+        boxes, det_source = self._detect_vertebrae(pil_img, patient_id=None)
         roi_items, geom_34 = self._crop_and_extract(pil_img, boxes)
 
         glob_t = self.eval_tf(letterbox_rgb(pil_img, 256)).unsqueeze(0).to(self.device)
@@ -644,7 +673,7 @@ class SEFInferenceEngine:
             .unsqueeze(0)
             .to(self.device)
         )
-        clin_12 = build_clinical_12(used_age, used_gender, self.age_mean, self.age_std)
+        clin_12 = build_clinical_12(age_months, gender, self.age_mean, self.age_std)
         tab_raw = np.concatenate([clin_12, geom_34]).astype(np.float32)
         tab_norm = (tab_raw - self.tab_mean) / self.tab_scale
         tab_t = torch.tensor(tab_norm, dtype=torch.float32, device=self.device).unsqueeze(0)
@@ -672,13 +701,41 @@ class SEFInferenceEngine:
             raise RuntimeError("Cephalometric classification model weights not found.")
 
         p3_raw = np.mean(p3_list, axis=0)
-        # Apply V6 Real-Val calibrated PeakOpt multiplier (m_Y=2.38 -> 83.7% natural-equiv Acc, X:86% Y:57% Z:90%)
         p3 = p3_raw.copy()
         p3[1] *= 2.38
         p3 = p3 / max(1e-8, float(p3.sum()))
         p5 = np.mean(p5_list, axis=0)
         p9 = np.mean(p9_list, axis=0)
+        return roi_items, det_source, p3, p5, p9, active_models
 
+    @torch.no_grad()
+    def analyze(
+        self,
+        image_bytes: bytes,
+        filename: str = "",
+        patient_id: Optional[str] = None,
+        age_months: Optional[float] = None,
+        gender: Optional[int] = None,
+    ) -> dict:
+        self._ensure_models()
+        pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        W, H = pil_img.size
+
+        inferred_pid = normalize_pid(patient_id or Path(filename).stem or "")
+
+        # STEP A: Pull ONLY age & sex (never ground-truth stage!) before inference
+        demo = self.get_demographics_only(inferred_pid) if inferred_pid else None
+        used_age = float(age_months) if age_months is not None else (
+            float(demo["age_months"]) if demo else self.age_mean
+        )
+        used_gender = int(gender) if gender is not None else (
+            int(demo["gender"]) if demo else 0
+        )
+
+        # STEP B: Strictly blind forward pass (image + age + sex ONLY -> frozen predictions)
+        roi_items, det_source, p3, p5, p9, active_models = self._run_blind_inference(
+            pil_img, used_age, used_gender
+        )
         pred3, pred5, pred9 = int(np.argmax(p3)), int(np.argmax(p5)), int(np.argmax(p9))
 
         clean_rois = []
@@ -687,10 +744,12 @@ class SEFInferenceEngine:
             d.pop("letterbox_pil", None)
             clean_rois.append(d)
 
+        # STEP C (POST-INFERENCE ONLY): Ground-truth lookup purely for Step 3 comparison table
+        gt_record = self.gt_index.get(inferred_pid) if inferred_pid else None
         if gt_record:
             comparison = {
                 "found": True,
-                "source": "dataset_MASTER_SEF.xlsx (Hand–Wrist Reference)",
+                "source": "Hand–Wrist Reference (Post-Inference Verification Only)",
                 "ground_truth": gt_record,
                 "stage_3": {
                     "exact": pred3 == gt_record["stage_3_idx"],
@@ -711,7 +770,7 @@ class SEFInferenceEngine:
         else:
             comparison = {
                 "found": False,
-                "source": "External Case (No Excel Record)",
+                "source": "External Case (No Reference Record)",
                 "ground_truth": None,
             }
 
@@ -726,7 +785,7 @@ class SEFInferenceEngine:
                 "age_years": round(used_age / 12.0, 1),
                 "gender": used_gender,
                 "gender_label": "Male" if used_gender == 1 else "Female",
-                "from_excel": gt_record is not None and age_months is None,
+                "from_excel": demo is not None and age_months is None,
             },
             "step1_detection": {
                 "detector": det_source,
