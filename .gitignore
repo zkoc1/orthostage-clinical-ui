@@ -1,0 +1,22 @@
+# Node / Vite
+frontend/node_modules/
+frontend/dist/
+*.log
+
+# Python / FastAPI
+__pycache__/
+*.pyc
+.venv/
+venv/
+backend/_yolo_cfg/
+backend/_sef_gt_cache.json
+backend/_sef_tab_scaler_cache.npz
+
+# Large model weights & private clinical Excel/images (never commit patient data or >100MB .pt files)
+*.pt
+*.pth
+*.onnx
+*.xlsx
+*.csv
+backend/weights/
+!backend/weights/.gitkeep
