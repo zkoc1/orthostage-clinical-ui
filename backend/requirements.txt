@@ -3,6 +3,7 @@ uvicorn>=0.29.0
 pydantic>=2.0.0
 torch>=2.1.0
 torchvision>=0.16.0
+timm>=1.0.0
 ultralytics>=8.1.0
 opencv-python>=4.8.0
 pillow>=10.0.0

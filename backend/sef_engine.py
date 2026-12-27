@@ -11,10 +11,16 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageEnhance
 from sklearn.preprocessing import StandardScaler
 from torchvision import models, transforms
 
+try:
+    import timm
+except ImportError:
+    timm = None
+
+BACKEND_DIR = Path(__file__).resolve().parent
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 EXCEL_SEF_PATH = WORKSPACE_ROOT / "dataset_MASTER_SEF.xlsx"
 TEST_ONLY_EXCEL_PATH = WORKSPACE_ROOT / "SEF_SADECE_TEST_ZERO_LEAKAGE" / "SEF_SADECE_TEST_300_ZERO_LEAKAGE.xlsx"
@@ -31,10 +37,16 @@ YOLO_WEIGHTS_PATH = (
     / "weights"
     / "best.pt"
 )
+# Primary SEF V8 (EffNetV2-M + DINOv2 ViT-S/14 5-Fold) search directories
+V8_WEIGHT_DIRS = [
+    BACKEND_DIR / "weights" / "sef",
+    WORKSPACE_ROOT / "SEF_V8_Zeynep_Final_5Fold",
+]
+# Legacy SEF V6 fallback weights
 MODEL_A_PATH = WORKSPACE_ROOT / "SEF_V6_Zeynep_Ref34_Sonuclar" / "best_ModelA_ConvNeXtS.pt"
 MODEL_B_PATH = WORKSPACE_ROOT / "SEF_V6_Zeynep_Ref34_Sonuclar" / "best_ModelB_EffNetV2S.pt"
 TEST_CSV_PATH = WORKSPACE_ROOT / "SEF_V6_Zeynep_Ref34_Sonuclar" / "sef_v6_zeynep_ref34_test_results.csv"
-SCALER_CACHE_PATH = Path(__file__).resolve().parent / "_sef_tab_scaler_cache.npz"
+SCALER_CACHE_PATH = BACKEND_DIR / "_sef_tab_scaler_cache.npz"
 
 STAGES_3 = ["X (Pre-peak)", "Y (Peak)", "Z (Post-peak)"]
 STAGES_3_CODE = ["X", "Y", "Z"]
@@ -173,6 +185,175 @@ def build_clinical_12(age_months: float, gender: float, age_mean: float, age_std
     )
 
 
+def build_clinical_12_v8(age_months: float, gender: float, age_mean: float, age_std: float) -> np.ndarray:
+    """SEF V8 clinical feature vector (exact match with edik_celebi_2026_sef_v8_zeynep_final_5fold.py)."""
+    a = (float(age_months) - age_mean) / max(1e-6, age_std)
+    sex = 1.0 if float(gender) > 0.5 else 0.0
+    g0, g1 = (1.0, 0.0) if sex < 0.5 else (0.0, 1.0)
+    age_yr = float(age_months) / 12.0
+    phase = 2.0 * math.pi * float(np.clip((age_yr - 8.0) / 10.0, 0.0, 1.0))
+    peak_center = 11.5 if sex < 0.5 else 13.5
+    peak_gauss = math.exp(-0.5 * ((age_yr - peak_center) / 1.5) ** 2)
+    return np.array(
+        [
+            a,
+            a**2,
+            a**3,
+            g0,
+            g1,
+            a * g0,
+            a * g1,
+            math.sin(phase),
+            math.cos(phase),
+            math.sin(2.0 * phase),
+            math.cos(2.0 * phase),
+            peak_gauss,
+        ],
+        dtype=np.float32,
+    )
+
+
+def tta2_pil(pil_img: Image.Image) -> Image.Image:
+    """Non-flip radiographic TTA pass: 2% center focus + gentle 1.06x contrast."""
+    w, h = pil_img.size
+    dx, dy = max(1, int(w * 0.02)), max(1, int(h * 0.02))
+    cropped = pil_img.crop((dx, dy, w - dx, h - dy)).resize((w, h), Image.BICUBIC)
+    return ImageEnhance.Contrast(cropped).enhance(1.06)
+
+
+def _create_dinov2_local_backbone():
+    if timm is None:
+        raise RuntimeError("timm is required to load SEF V8 weights (pip install timm).")
+    try:
+        m = timm.create_model(
+            "vit_small_patch14_dinov2.lvd142m",
+            pretrained=False,
+            num_classes=0,
+            dynamic_img_size=True,
+            dynamic_img_pad=True,
+        )
+        return m, False
+    except TypeError:
+        try:
+            m = timm.create_model(
+                "vit_small_patch14_dinov2.lvd142m",
+                pretrained=False,
+                num_classes=0,
+                dynamic_img_size=True,
+            )
+            return m, True
+        except TypeError:
+            m = timm.create_model(
+                "vit_small_patch14_dinov2.lvd142m",
+                pretrained=False,
+                num_classes=0,
+                img_size=280,
+            )
+            return m, True
+
+
+class DualStreamEffNetV2DinoV2Net(nn.Module):
+    """SEF V7 Kol 2 / V8 Base: Global EfficientNetV2-M + Local DINOv2 ViT-S/14 + Gated Attention."""
+
+    def __init__(self, tab_dim: int = 46):
+        super().__init__()
+        if timm is None:
+            raise RuntimeError("timm is required for SEF V8 (pip install timm).")
+        self.global_net = timm.create_model(
+            "tf_efficientnetv2_m.in21k_ft_in1k",
+            pretrained=False,
+            num_classes=0,
+        )
+        g_dim = self.global_net.num_features
+        self.local_net, self.need_resize_280 = _create_dinov2_local_backbone()
+        l_dim = self.local_net.num_features
+
+        self.g_proj = nn.Sequential(
+            nn.LayerNorm(g_dim), nn.Dropout(0.25), nn.Linear(g_dim, 256), nn.GELU(), nn.LayerNorm(256)
+        )
+        self.l_proj = nn.Sequential(
+            nn.LayerNorm(l_dim), nn.Dropout(0.20), nn.Linear(l_dim, 256), nn.GELU(), nn.LayerNorm(256)
+        )
+        self.vert_emb = nn.Embedding(3, 256)
+        self.attn_V = nn.Linear(256, 128)
+        self.attn_U = nn.Linear(256, 128)
+        self.attn_w = nn.Linear(128, 1)
+        self.cat_proj = nn.Sequential(nn.Linear(256 * 3, 256), nn.GELU(), nn.LayerNorm(256))
+        self.tab_mlp = nn.Sequential(
+            nn.Linear(tab_dim, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Dropout(0.10),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+        )
+        self.fusion = nn.Sequential(
+            nn.LayerNorm(896),
+            nn.Dropout(0.25),
+            nn.Linear(896, 384),
+            nn.GELU(),
+            nn.LayerNorm(384),
+            nn.Dropout(0.20),
+            nn.Linear(384, 256),
+            nn.GELU(),
+            nn.LayerNorm(256),
+        )
+        self.head_3c = nn.Linear(256, 3)
+        self.head_9c = nn.Linear(256, 9)
+        self.head_coral = nn.Linear(256, 8)
+
+    def forward(self, x_glob: torch.Tensor, x_rois: torch.Tensor, x_tab: torch.Tensor):
+        B = x_glob.size(0)
+        f_g = self.g_proj(self.global_net(x_glob))
+        rois_flat = x_rois.view(B * 3, x_rois.size(2), x_rois.size(3), x_rois.size(4))
+        if self.need_resize_280:
+            rois_flat = F.interpolate(rois_flat, size=(280, 280), mode="bilinear", align_corners=False)
+        f_l = self.l_proj(self.local_net(rois_flat)).view(B, 3, 256)
+        ids = torch.arange(3, device=x_glob.device).unsqueeze(0).expand(B, 3)
+        f_l = f_l + self.vert_emb(ids)
+        gated = torch.tanh(self.attn_V(f_l)) * torch.sigmoid(self.attn_U(f_l))
+        alpha = F.softmax(self.attn_w(gated).squeeze(-1), dim=1)
+        f_attn = torch.sum(f_l * alpha.unsqueeze(-1), dim=1)
+        f_cat = self.cat_proj(f_l.reshape(B, 768))
+        f_tab = self.tab_mlp(x_tab)
+        z = self.fusion(torch.cat([f_g, f_attn, f_cat, f_tab], dim=1))
+        return self.head_3c(z), self.head_9c(z), self.head_coral(z), z, alpha
+
+
+class ResidualLatentAdapterHeads(nn.Module):
+    """SEF V8-1a (3-class) and V8-1b (5-class) 256-D Residual Latent Adapter Heads."""
+
+    def __init__(self, dim: int = 256, dropout: float = 0.25):
+        super().__init__()
+        self.adapter = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim, dim),
+        )
+        self.res_scale = nn.Parameter(torch.tensor(0.5))
+        self.out_norm = nn.LayerNorm(dim)
+        self.head_3c = nn.Linear(dim, 3)
+        self.head_9c = nn.Linear(dim, 9)
+        self.head_coral = nn.Linear(dim, 8)
+
+    def forward(self, z: torch.Tensor):
+        z_ref = self.out_norm(z + self.res_scale * self.adapter(z))
+        return self.head_3c(z_ref), self.head_9c(z_ref), self.head_coral(z_ref)
+
+
+def _find_v8_bundle() -> Tuple[Optional[Path], Optional[Path], Optional[Path]]:
+    for d in V8_WEIGHT_DIRS:
+        p9 = d / "sef_9c.pt"
+        if p9.exists():
+            p3 = d / "sef_3c.pt"
+            p5 = d / "sef_5c.pt"
+            return p9, (p3 if p3.exists() else None), (p5 if p5.exists() else None)
+    return None, None, None
+
+
 class DualStreamFullSEFOrd9Net(nn.Module):
     def __init__(self, backbone_type: str = "convnext_small", tab_dim: int = 46):
         super().__init__()
@@ -264,6 +445,13 @@ class SEFInferenceEngine:
         self.tab_scale: Optional[np.ndarray] = None
 
         self.yolo_model = None
+        self.v8_ready: bool = False
+        self.v8_base_model: Optional[DualStreamEffNetV2DinoV2Net] = None
+        self.v8_adapter_model: Optional[ResidualLatentAdapterHeads] = None
+        self.v8_folds_9c: List[dict] = []
+        self.v8_folds_3c: List[dict] = []
+        self.v8_folds_5c: List[dict] = []
+        self.v8_mean_mY: float = 1.0
         self.model_a: Optional[DualStreamFullSEFOrd9Net] = None
         self.model_b: Optional[DualStreamFullSEFOrd9Net] = None
         self._models_loaded = False
@@ -414,17 +602,44 @@ class SEFInferenceEngine:
             except Exception:
                 self.yolo_model = None
 
-        if MODEL_A_PATH.exists():
-            m_a = DualStreamFullSEFOrd9Net("convnext_small", tab_dim=46).to(self.device)
-            m_a.load_state_dict(torch.load(MODEL_A_PATH, map_location=self.device, weights_only=True))
-            m_a.eval()
-            self.model_a = m_a
+        # 1) Primary: SEF V8 5-Fold Bundle (EffNetV2-M + DINOv2 ViT-S/14 + V8-1a/1b Adapters)
+        p9, p3, p5 = _find_v8_bundle()
+        if p9 is not None and timm is not None:
+            try:
+                b9 = torch.load(p9, map_location="cpu", weights_only=False)
+                folds_9 = b9.get("folds", [b9] if "model_state" in b9 else [])
+                if folds_9:
+                    tab_dim = int(folds_9[0].get("tab_dim", 46))
+                    self.v8_base_model = DualStreamEffNetV2DinoV2Net(tab_dim=tab_dim).to(self.device)
+                    self.v8_base_model.eval()
+                    self.v8_adapter_model = ResidualLatentAdapterHeads(dim=256).to(self.device)
+                    self.v8_adapter_model.eval()
+                    self.v8_folds_9c = folds_9
+                    if p3 is not None:
+                        b3 = torch.load(p3, map_location="cpu", weights_only=False)
+                        self.v8_folds_3c = b3.get("folds", [b3] if "adapter_state" in b3 else [])
+                        self.v8_mean_mY = float(b3.get("mean_mY_peakopt", 1.0))
+                    if p5 is not None:
+                        b5 = torch.load(p5, map_location="cpu", weights_only=False)
+                        self.v8_folds_5c = b5.get("folds", [b5] if "adapter_state" in b5 else [])
+                    self.v8_ready = True
+            except Exception as exc:
+                print(f"[SEF V8] Load fallback to V6 due to: {exc}")
+                self.v8_ready = False
 
-        if MODEL_B_PATH.exists():
-            m_b = DualStreamFullSEFOrd9Net("efficientnet_v2_s", tab_dim=46).to(self.device)
-            m_b.load_state_dict(torch.load(MODEL_B_PATH, map_location=self.device, weights_only=True))
-            m_b.eval()
-            self.model_b = m_b
+        # 2) Fallback: Local SEF V6 Dual-Backbone Ensemble (ConvNeXt-Small + EfficientNetV2-S)
+        if not self.v8_ready:
+            if MODEL_A_PATH.exists():
+                m_a = DualStreamFullSEFOrd9Net("convnext_small", tab_dim=46).to(self.device)
+                m_a.load_state_dict(torch.load(MODEL_A_PATH, map_location=self.device, weights_only=True))
+                m_a.eval()
+                self.model_a = m_a
+
+            if MODEL_B_PATH.exists():
+                m_b = DualStreamFullSEFOrd9Net("efficientnet_v2_s", tab_dim=46).to(self.device)
+                m_b.load_state_dict(torch.load(MODEL_B_PATH, map_location=self.device, weights_only=True))
+                m_b.eval()
+                self.model_b = m_b
 
         self._models_loaded = True
 
@@ -498,7 +713,7 @@ class SEFInferenceEngine:
 
         for cid in (0, 1, 2):
             xc, yc, bw, bh, conf = boxes[cid]
-            pad_w, pad_h = bw * 0.12, bh * 0.12
+            pad_w, pad_h = (bw * 0.08, bh * 0.10) if self.v8_ready else (bw * 0.12, bh * 0.12)
             x1 = max(0, int((xc - bw / 2 - pad_w) * W))
             y1 = max(0, int((yc - bh / 2 - pad_h) * H))
             x2 = min(W, int((xc + bw / 2 + pad_w) * W))
@@ -509,7 +724,8 @@ class SEFInferenceEngine:
                 y2 = min(H, y1 + 8)
 
             crop = pil_img.crop((x1, y1, x2, y2))
-            lb_crop = letterbox_rgb(crop, 224)
+            lb_size = 288 if self.v8_ready else 224
+            lb_crop = letterbox_rgb(crop, lb_size)
             r34 = extract_ref34_full_6(crop)
             yolo_feats.extend([bw, bh, bh / max(1e-5, bw)])
             ref34_feats.extend(r34)
@@ -560,19 +776,28 @@ class SEFInferenceEngine:
         return roi_items, geom_34
 
     def status(self) -> dict:
+        p9, p3, p5 = _find_v8_bundle()
+        v8_available = p9 is not None and timm is not None
+        active_list = []
+        if YOLO_WEIGHTS_PATH.exists():
+            active_list.append("YOLO (C2/C3/C4)")
+        if v8_available:
+            active_list.append("SEF V8 Global EfficientNetV2-M + Local DINOv2 ViT-S/14 (5-Fold)")
+            if p3 is not None:
+                active_list.append("V8-1a 3-Class Residual Adapter (Same-Sex Feature-SMOTE)")
+            if p5 is not None:
+                active_list.append("V8-1b 5-Class Residual Adapter (Same-Sex Feature-SMOTE)")
+        else:
+            if MODEL_A_PATH.exists():
+                active_list.append("ConvNeXt-Small Dual-Stream (V6 Fallback)")
+            if MODEL_B_PATH.exists():
+                active_list.append("EfficientNetV2-S Dual-Stream (V6 Fallback)")
         return {
             "modality": "SEF",
-            "ready": MODEL_A_PATH.exists() or MODEL_B_PATH.exists(),
+            "pipeline_version": "SEF V8 (5-Fold EffNetV2-M + DINOv2)" if v8_available else "SEF V6 Fallback",
+            "ready": v8_available or MODEL_A_PATH.exists() or MODEL_B_PATH.exists(),
             "yolo_ready": YOLO_WEIGHTS_PATH.exists(),
-            "models": [
-                name
-                for name, p in [
-                    ("YOLOv8 (C2/C3/C4)", YOLO_WEIGHTS_PATH),
-                    ("ConvNeXt-Small Dual-Stream", MODEL_A_PATH),
-                    ("EfficientNetV2-S Dual-Stream", MODEL_B_PATH),
-                ]
-                if p.exists()
-            ],
+            "models": active_list,
             "gt_records": len(self.gt_index),
             "device": str(self.device),
         }
@@ -656,6 +881,82 @@ class SEFInferenceEngine:
             }
         return None
 
+    def _run_blind_inference_v8(
+        self,
+        pil_img: Image.Image,
+        roi_items: List[dict],
+        geom_34: np.ndarray,
+        age_months: float,
+        gender: int,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str]]:
+        """SEF V8 5-Fold Ensemble + 2x Non-Flip Radiographic TTA (EffNetV2-M + DINOv2 ViT-S/14)."""
+        g_pil_1 = letterbox_rgb(pil_img, 288)
+        g_pil_2 = tta2_pil(g_pil_1)
+        g_t1 = self.eval_tf(g_pil_1).unsqueeze(0).to(self.device)
+        g_t2 = self.eval_tf(g_pil_2).unsqueeze(0).to(self.device)
+
+        r_pils_1 = [item["letterbox_pil"] for item in roi_items]
+        r_pils_2 = [tta2_pil(im) for im in r_pils_1]
+        r_t1 = torch.stack([self.eval_tf(im) for im in r_pils_1], dim=0).unsqueeze(0).to(self.device)
+        r_t2 = torch.stack([self.eval_tf(im) for im in r_pils_2], dim=0).unsqueeze(0).to(self.device)
+
+        p3_folds, p5_folds, p9_folds = [], [], []
+        n_folds = len(self.v8_folds_9c)
+
+        for f_idx in range(n_folds):
+            ck9 = self.v8_folds_9c[f_idx]
+            sc = ck9.get("scaler", {})
+            a_mean = float(sc.get("age_mean", self.age_mean))
+            a_std = float(sc.get("age_std", self.age_std))
+            t_mean = np.asarray(sc.get("mean_", self.tab_mean), dtype=np.float32)
+            t_scale = np.asarray(sc.get("scale_", self.tab_scale), dtype=np.float32)
+            t_scale = np.where(t_scale < 1e-6, 1.0, t_scale)
+
+            clin_12 = build_clinical_12_v8(age_months, gender, a_mean, a_std)
+            tab_raw = np.concatenate([clin_12, geom_34]).astype(np.float32)
+            tab_t = torch.tensor((tab_raw - t_mean) / t_scale, dtype=torch.float32, device=self.device).unsqueeze(0)
+
+            self.v8_base_model.load_state_dict(ck9["model_state"])
+            self.v8_base_model.eval()
+            l3_1, l9_1, lc_1, z1, _ = self.v8_base_model(g_t1, r_t1, tab_t)
+            l3_2, l9_2, lc_2, z2, _ = self.v8_base_model(g_t2, r_t2, tab_t)
+            z_tta = 0.5 * (z1 + z2)
+
+            # 9-Class (V7 Kol 2 — direct P9)
+            p3_base_1, p5_base_1, p9_1 = decode_multitask_probs(l3_1, l9_1, lc_1)
+            p3_base_2, p5_base_2, p9_2 = decode_multitask_probs(l3_2, l9_2, lc_2)
+            p9_f = (0.5 * (p9_1 + p9_2)).squeeze(0).cpu().numpy()
+            p9_folds.append(p9_f)
+
+            # 3-Class (V8-1a Residual LatentAdapterHeads + 0.50*P3 + 0.30*P9->3 + 0.20*PCORAL)
+            if f_idx < len(self.v8_folds_3c):
+                self.v8_adapter_model.load_state_dict(self.v8_folds_3c[f_idx]["adapter_state"])
+                self.v8_adapter_model.eval()
+                al3, al9, alc = self.v8_adapter_model(z_tta)
+                p3_a, _, _ = decode_multitask_probs(al3, al9, alc)
+                p3_folds.append(p3_a.squeeze(0).cpu().numpy())
+            else:
+                p3_folds.append((0.5 * (p3_base_1 + p3_base_2)).squeeze(0).cpu().numpy())
+
+            # 5-Class (V8-1b Residual LatentAdapterHeads -> P9->P5)
+            if f_idx < len(self.v8_folds_5c):
+                self.v8_adapter_model.load_state_dict(self.v8_folds_5c[f_idx]["adapter_state"])
+                self.v8_adapter_model.eval()
+                bl3, bl9, blc = self.v8_adapter_model(z_tta)
+                _, p5_b, _ = decode_multitask_probs(bl3, bl9, blc)
+                p5_folds.append(p5_b.squeeze(0).cpu().numpy())
+            else:
+                p5_folds.append((0.5 * (p5_base_1 + p5_base_2)).squeeze(0).cpu().numpy())
+
+        p3 = np.mean(p3_folds, axis=0)
+        p3 = p3 / max(1e-8, float(p3.sum()))
+        p5 = np.mean(p5_folds, axis=0)
+        p5 = p5 / max(1e-8, float(p5.sum()))
+        p9 = np.mean(p9_folds, axis=0)
+        p9 = p9 / max(1e-8, float(p9.sum()))
+        active = [f"SEF V8 ({n_folds}-Fold EffNetV2-M + DINOv2 ViT-S/14 + 2× TTA)"]
+        return p3, p5, p9, active
+
     def _run_blind_inference(
         self, pil_img: Image.Image, age_months: float, gender: int, roi_lookup_id: Optional[str] = None
     ) -> Tuple[List[dict], str, np.ndarray, np.ndarray, np.ndarray, List[str]]:
@@ -666,6 +967,12 @@ class SEFInferenceEngine:
         """
         boxes, det_source = self._detect_vertebrae(pil_img, patient_id=roi_lookup_id)
         roi_items, geom_34 = self._crop_and_extract(pil_img, boxes)
+
+        if self.v8_ready:
+            p3, p5, p9, active_models = self._run_blind_inference_v8(
+                pil_img, roi_items, geom_34, age_months, gender
+            )
+            return roi_items, det_source, p3, p5, p9, active_models
 
         glob_t = self.eval_tf(letterbox_rgb(pil_img, 256)).unsqueeze(0).to(self.device)
         rois_t = (
